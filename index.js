@@ -4,7 +4,13 @@ const axios = require('axios');
 const crypto = require("crypto");
 
 const app = express();
-app.use(cors());
+app.use(cors({
+  origin: [
+    'http://localhost:3000',
+    'https://hosted-session-configurable-fronten.vercel.app'
+  ],
+  credentials: true
+}));
 app.use(express.json());
 const port = 3001;
 

@@ -4,13 +4,7 @@ const axios = require('axios');
 const crypto = require("crypto");
 
 const app = express();
-app.use(cors({
-  origin: [
-    'http://localhost:3000',
-    'https://hosted-session-configurable-fronten.vercel.app'
-  ],
-  credentials: true
-}));
+app.use(cors());
 app.use(express.json());
 const port = 3001;
 
@@ -214,16 +208,24 @@ app.post('/api/initiate-authentication', async (req, res) => {
     const endTime = Date.now();
     requestLog.duration = `${endTime - startTime}ms`;
 
+    // ✅ FIXED: Extract authentication status from the correct location
+    const authenticationStatus = response.data.authentication?.authenticationStatus || 
+                                 response.data.transaction?.authenticationStatus ||
+                                 'UNKNOWN';
+    
     console.log('[STEP 1] Response status:', response.status);
-    console.log('[STEP 1] Authentication status:', response.data.authentication?.status);
+    console.log('[STEP 1] Authentication status:', authenticationStatus);
     console.log('[STEP 1] Gateway recommendation:', response.data.response?.gatewayRecommendation);
 
+    // ✅ FIXED: Return clear authentication status
     res.json({
       success: true,
       step: 1,
       data: response.data,
-      authenticationStatus: response.data.authentication?.status,
+      authenticationStatus: authenticationStatus,
       gatewayRecommendation: response.data.response?.gatewayRecommendation,
+      // ✅ ADDED: Include recommendation for frontend logic
+      shouldAuthenticate: authenticationStatus === 'AUTHENTICATION_AVAILABLE',
       apiLog: requestLog
     });
 
@@ -272,43 +274,46 @@ app.post('/api/authenticate-payer', async (req, res) => {
   try {
     console.log('[STEP 2] Authenticate Payer - Request received');
 
-    const { merchantConfig, sessionId, orderId, transactionId, amount, redirectResponseUrl } = req.body;
+    const { merchantConfig, sessionId, orderId, transactionId, amount, redirectResponseUrl, device } = req.body;
 
-    if (!merchantConfig || !sessionId || !orderId || !transactionId || !amount) {
+    if (!merchantConfig || !sessionId || !orderId || !transactionId) {
       return res.status(400).json({
         success: false,
         error: 'Missing required parameters',
-        details: 'merchantConfig, sessionId, orderId, transactionId, and amount are required'
+        details: 'merchantConfig, sessionId, orderId, and transactionId are required'
       });
     }
 
     const apiUrl = buildGatewayUrl(merchantConfig, `/order/${orderId}/transaction/${transactionId}`);
     
+    // ✅ FIXED: Use device details from request, or provide defaults
+    const deviceDetails = device || {
+      browser: "MOZILLA",
+      browserDetails: {
+        "3DSecureChallengeWindowSize": "FULL_SCREEN",
+        "acceptHeaders": "application/json",
+        "colorDepth": 24,
+        "javaEnabled": true,
+        "language": "en-US",
+        "screenHeight": 768,
+        "screenWidth": 1024,
+        "timeZone": 273
+      }
+    };
+    
     const payload = {
       "apiOperation": "AUTHENTICATE_PAYER",
+      "authentication": {
+        "redirectResponseUrl": redirectResponseUrl || `${merchantConfig.merchantUrl}/payment-callback`
+      },
+      "order": {
+        "amount": amount || "0",
+        "currency": merchantConfig.currency || "USD"
+      },
       "session": {
         "id": sessionId
       },
-      "order": {
-        "amount": amount,
-        "currency": merchantConfig.currency || "USD"
-      },
-      "authentication": {
-        "redirectResponseUrl": redirectResponseUrl || `${req.protocol}://${req.get('host')}/authentication-callback`
-      },
-      "device": {
-        "browser": "MOZILLA",
-        "browserDetails": {
-          "3DSecureChallengeWindowSize": "FULL_SCREEN",
-          "acceptHeaders": "application/json",
-          "colorDepth": 24,
-          "javaEnabled": true,
-          "language": "en-US",
-          "screenHeight": 640,
-          "screenWidth": 480,
-          "timeZone": 273
-        }
-      }
+      "device": deviceDetails
     };
 
     console.log('[STEP 2] API URL:', apiUrl);
@@ -336,25 +341,20 @@ app.post('/api/authenticate-payer', async (req, res) => {
     const endTime = Date.now();
     requestLog.duration = `${endTime - startTime}ms`;
 
-    console.log('[STEP 2] Response status:', response.status);
-    console.log('[STEP 2] Authentication status:', response.data.authentication?.status);
+    const redirectHtml = response.data.authentication?.redirect?.html;
+    const authenticationStatus = response.data.authentication?.authenticationStatus || 
+                                 response.data.transaction?.authenticationStatus;
 
-    // Extract HTML from various possible locations
-    let redirectHtml = null;
-    if (response.data.authentication?.redirect?.html) {
-      redirectHtml = response.data.authentication.redirect.html;
-      console.log('[STEP 2] Found HTML in authentication.redirect.html');
-    } else if (response.data.authentication?.redirectHtml) {
-      redirectHtml = response.data.authentication.redirectHtml;
-      console.log('[STEP 2] Found HTML in authentication.redirectHtml');
-    }
+    console.log('[STEP 2] Response status:', response.status);
+    console.log('[STEP 2] Authentication status:', authenticationStatus);
+    console.log('[STEP 2] Has redirect HTML:', !!redirectHtml);
 
     res.json({
       success: true,
       step: 2,
       data: response.data,
-      authenticationStatus: response.data.authentication?.status,
       redirectHtml: redirectHtml,
+      authenticationStatus: authenticationStatus,
       gatewayRecommendation: response.data.response?.gatewayRecommendation,
       apiLog: requestLog
     });
@@ -391,8 +391,8 @@ app.post('/api/authenticate-payer', async (req, res) => {
   }
 });
 
-// STEP 3: Authorize/Pay
-// Complete payment with 3DS authentication result (using session)
+// STEP 3: Authorize/Pay Transaction
+// Complete the payment (with or without 3DS)
 app.post('/api/authorize-pay', async (req, res) => {
   const startTime = Date.now();
   const requestLog = {
@@ -414,17 +414,17 @@ app.post('/api/authorize-pay', async (req, res) => {
       });
     }
 
-    // Generate NEW transaction ID for the payment transaction
+    // Create a NEW transaction ID for the payment
     const paymentTransactionId = crypto.randomBytes(8).toString("hex");
-    console.log('[STEP 3] Authentication Transaction ID:', transactionId);
-    console.log('[STEP 3] NEW Payment Transaction ID:', paymentTransactionId);
+    console.log('[STEP 3] Auth Transaction ID:', transactionId);
+    console.log('[STEP 3] Payment Transaction ID:', paymentTransactionId);
 
     const apiUrl = buildGatewayUrl(merchantConfig, `/order/${orderId}/transaction/${paymentTransactionId}`);
     
     const payload = {
       "apiOperation": "PAY",
       "authentication": {
-        "transactionId": transactionId  // Link to the authentication transaction
+        "transactionId": transactionId  // Reference the auth transaction
       },
       "order": {
         "reference": orderId
